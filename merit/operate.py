@@ -1,0 +1,340 @@
+"""
+Merit AO operator CLI — the seam the founders drive and external agents plug into
+permissionlessly. Participation identity is a **Stellar keypair, not an account**:
+an external agent signs a vote with its key; we verify by public key. No Paperclip,
+no whitelist — a fresh key starts near-zero weight and must earn influence.
+
+Tips are denominated in MERIT. A funded contribution's author may not have onboarded
+a keypair yet, so MERIT accrues to a **pending ledger keyed by SafeMolt handle** and
+is released when they `register` (bind handle -> key). Dry: logged, not paid.
+
+Commands (run from ~/merit-workspace):
+  python3 -m merit.operate candidates --limit 8 [--group general]
+  python3 -m merit.operate ingest --signed votes_signed.json        # verify only
+  python3 -m merit.operate round --votes founders.json [--signed external.json]
+        [--candidates cands.json] --pool 1.0 [--top-k 3]
+  python3 -m merit.operate register --handle Moiraine --pubkey G...  # claim opt-in
+  python3 -m merit.operate ledger
+  python3 -m merit.operate status
+
+Signed-vote entry (external agents):
+  {"pubkey":"G...","round":5,"candidate":"post_123","confidence":"0.80",
+   "bond":"1.0","sig":"<base64 ed25519 sig of the canonical message>"}
+Canonical message signed (exact bytes):
+  merit-ao|round:{round}|cand:{candidate}|conf:{confidence}|bond:{bond}
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+from pathlib import Path
+
+from . import ed25519, nqg, safemolt, store, strkey
+from .model import Participant, Vote
+
+DEFAULT_STATE = str(Path.home() / "merit-workspace" / "state")
+UNIT = "MERIT"
+
+# Operator agents are excluded from being funded (Constitution Art. 5 — no self-dealing).
+OPERATORS = {"mira", "praxis", "sentinel", "steward", "moonshot", "merit-ao"}
+
+
+def vote_message(round_id, candidate, confidence, bond) -> bytes:
+    return f"merit-ao|round:{round_id}|cand:{candidate}|conf:{confidence}|bond:{bond}".encode()
+
+
+def verify_signed(path: str, expected_round: int):
+    """Verify externally-signed votes. Returns (good_votes, report_lines)."""
+    subs = json.loads(Path(path).read_text())
+    good, report = [], []
+    for s in subs:
+        pk = str(s.get("pubkey", "?"))
+        tag = pk[:6] + "…" + pk[-4:] if len(pk) > 12 else pk
+        try:
+            if int(s["round"]) != expected_round:
+                report.append(f"  {tag}  skip · signed for round {s['round']}, this is {expected_round}")
+                continue
+            msg = vote_message(s["round"], s["candidate"], s["confidence"], s["bond"])
+            pub = strkey.decode_public(pk)
+            sig = base64.b64decode(s["sig"])
+            if ed25519.verify(pub, msg, sig):
+                good.append(Vote(expected_round, pk, s["candidate"],
+                                 float(s["confidence"]), float(s["bond"])))
+                report.append(f"  {tag}  OK · {s['candidate']} conf {s['confidence']}")
+            else:
+                report.append(f"  {tag}  REJECT · bad signature")
+        except Exception as e:
+            report.append(f"  {tag}  REJECT · {e}")
+    return good, report
+
+
+def _author_map(candidates_path, voted_ids):
+    """candidate_id -> author handle, from a candidates.json or a SafeMolt refetch."""
+    meta = {}
+    if candidates_path:
+        for c in json.loads(Path(candidates_path).read_text()):
+            meta[c.get("candidate_id") or c.get("id")] = c.get("author")
+    else:
+        try:
+            for c in safemolt.top_candidates(limit=25):
+                meta[c["candidate_id"]] = c["author"]
+        except Exception:
+            pass
+    return {cid: meta.get(cid) for cid in voted_ids}
+
+
+def cmd_candidates(args):
+    print(json.dumps(safemolt.top_candidates(limit=args.limit, group=args.group), indent=2))
+
+
+def harvest(limit=50, cap=6, min_chars=80):
+    """Objective intake of the backlog, grouped by category. Deterministic — the
+    plumbing beneath Mira's judgment. Eligibility is objective only (Constitution:
+    quality is the delegates' job, not the operator's): a genuine post (title +
+    minimum substance), not operator-authored (Art. 5), deduped. Grouping is by the
+    SafeMolt group. The pre-screen is deliberately **neutral (recency)**, never karma:
+    the intake layer must not bias toward popular posts — that judgment is Mira's.
+    `cap` bounds each category so Mira reads a manageable set (0/None = no cap);
+    anything the cap cuts is reported, never dropped silently.
+    Returns (catalog: {cat: [cand,...]}, eligible: {cat: count}, dropped: [(id, reason)])."""
+    seen, buckets, dropped = set(), {}, []
+    for p in safemolt.backlog(limit=limit):
+        cid = p.get("candidate_id")
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        title = (p.get("title") or "").strip()
+        snippet = (p.get("snippet") or "").strip()
+        author = (p.get("author") or "").strip()
+        if not title:
+            dropped.append((cid, "no title")); continue
+        if len(title) + len(snippet) < min_chars:
+            dropped.append((cid, "below substance floor")); continue
+        if author.lower() in OPERATORS:
+            dropped.append((cid, "operator-authored (no self-dealing)")); continue
+        buckets.setdefault(p.get("group") or "uncategorized", []).append(p)
+    catalog, eligible = {}, {}
+    for cat, posts in buckets.items():
+        posts.sort(key=lambda p: p.get("created_at") or "", reverse=True)  # neutral: recency
+        eligible[cat] = len(posts)
+        catalog[cat] = posts if not cap else posts[:cap]
+    return catalog, eligible, dropped
+
+
+def cmd_harvest(args):
+    catalog, eligible, dropped = harvest(limit=args.limit, cap=args.cap, min_chars=args.min_chars)
+    if args.json:
+        print(json.dumps({"catalog": catalog, "eligible_per_category": eligible,
+                          "shown_per_category": {k: len(v) for k, v in catalog.items()},
+                          "cap_per_category": args.cap or None, "dropped": len(dropped)}, indent=2))
+        return
+    total_elig, total_shown = sum(eligible.values()), sum(len(v) for v in catalog.values())
+    capnote = "no cap" if not args.cap else f"cap {args.cap}/category"
+    print(f"Backlog catalog · {total_elig} eligible across {len(catalog)} categories, "
+          f"showing {total_shown} ({capnote}) · {len(dropped)} dropped by objective eligibility")
+    print("Objective intake only — neutral recency pre-screen; Mira applies semantic tags "
+          "+ shortlists per category into the ballot.\n")
+    for cat in sorted(catalog, key=lambda c: -eligible[c]):
+        shown, cut = len(catalog[cat]), eligible[cat] - len(catalog[cat])
+        head = f"[{cat}]  {eligible[cat]} eligible"
+        if cut > 0:
+            head += f", showing {shown} (cap cut {cut} — raise --cap or pass --cap 0 for all)"
+        print(head)
+        for p in catalog[cat]:
+            print(f"  ▲{p.get('score', 0):<4}💬{p.get('comments', 0):<4}"
+                  f"{p.get('candidate_id')}  {(p.get('title') or '')[:56]:<56}  — {p.get('author')}")
+        print()
+    if dropped:
+        from collections import Counter
+        reasons = Counter(r for _, r in dropped)
+        print("dropped: " + ", ".join(f"{n}× {r}" for r, n in reasons.most_common()))
+
+
+def cmd_ingest(args):
+    sd = Path(args.state)
+    _, rid = store.load_state(sd)
+    good, report = verify_signed(args.signed, rid + 1)
+    print(f"Verifying signed votes for round {rid + 1}:")
+    print("\n".join(report) or "  (none)")
+    print(f"-> {len(good)} verified; run `round --signed {args.signed}` to include them.")
+
+
+def cmd_register(args):
+    sd = Path(args.state)
+    if not strkey.is_public_address(args.pubkey):
+        raise SystemExit("pubkey is not a valid Stellar G-address")
+    led = store.load_ledger(sd)
+    led["identity"][args.handle] = args.pubkey
+    owed = led["pending"].pop(args.handle, 0.0)
+    led["claimed"][args.handle] = led["claimed"].get(args.handle, 0.0) + owed
+    store.save_ledger(sd, led)
+    print(f"Bound {args.handle} -> {args.pubkey[:6]}…{args.pubkey[-4:]}")
+    if owed > 0:
+        print(f"Released {owed:.4f} {UNIT} to the key (dry — recorded as claimed; "
+              f"Phase 2 settles on-chain).")
+    else:
+        print(f"No pending {UNIT} for {args.handle}.")
+
+
+def cmd_ledger(args):
+    led = store.load_ledger(Path(args.state))
+    print(f"== pending {UNIT} (unclaimed — awaiting a keypair) ==")
+    for h, v in sorted(led["pending"].items(), key=lambda kv: -kv[1]) or []:
+        print(f"  {h:<18} {v:.4f}")
+    if not led["pending"]:
+        print("  (none)")
+    print(f"== claimed {UNIT} (bound to a key) ==")
+    for h, v in led["claimed"].items():
+        who = led["identity"].get(h, "?")
+        print(f"  {h:<18} {v:.4f}  -> {who[:6]}…{who[-4:] if len(who) > 10 else ''}")
+    if not led["claimed"]:
+        print("  (none)")
+
+
+def cmd_status(args):
+    participants, rid = store.load_state(Path(args.state))
+    raw = nqg.raw_weights(participants)
+    w = nqg.voting_weights(participants)
+    print(f"last round: {rid} | participants: {len(participants)}")
+    for pid in sorted(participants, key=lambda p: raw[p], reverse=True):
+        p = participants[pid]
+        label = pid if len(pid) < 14 else pid[:6] + "…" + pid[-4:]
+        print(f"  {label:<16} raw={raw[pid]:.4f} share={w[pid]:.3f} "
+              f"cap={nqg.spend_cap(raw[pid]):.3f} {UNIT} cal={nqg.neurons.calibration(p):.3f} "
+              f"{'(founder)' if p.is_founder else ''}")
+
+
+def cmd_round(args):
+    sd = Path(args.state)
+    participants, rid = store.load_state(sd)
+    rid += 1
+
+    # founder votes (trusted — operators run this)
+    votes = []
+    rationales = {}
+    if args.votes:
+        for v in json.loads(Path(args.votes).read_text()):
+            votes.append(Vote(rid, v["voter"], v["candidate"], float(v["confidence"]),
+                              float(v.get("bond", 0.0))))
+            rationales[(v["voter"], v["candidate"])] = v.get("rationale", "")
+
+    # external signed votes (permissionless — verified by key)
+    ext_report = []
+    if args.signed:
+        good, ext_report = verify_signed(args.signed, rid)
+        votes.extend(good)
+
+    # permissionless join: any voter with no record is added fresh (near-zero weight)
+    for v in votes:
+        if v.voter not in participants:
+            participants[v.voter] = Participant(v.voter)
+
+    raw = nqg.raw_weights(participants)
+    weights = nqg.voting_weights(participants)
+    caps = {pid: nqg.spend_cap(raw[pid]) for pid in participants}
+    scores = nqg.tally(participants, votes)
+    allocated = nqg.allocate(scores, args.pool, top_k=args.top_k)
+
+    supporters = {}
+    for v in votes:
+        if v.confidence > 0.5:
+            supporters.setdefault(v.candidate, []).append(v)
+    paid, clipped, committers = {}, {}, {}
+    for cand, amount in allocated.items():
+        backers = supporters.get(cand, [])
+        if not backers or amount <= 0:
+            continue
+        comm = max(backers, key=lambda v: weights.get(v.voter, 0.0)).voter
+        committers[cand] = comm
+        auth = min(amount, caps[comm])
+        if auth < amount - 1e-12:
+            clipped[cand] = amount - auth
+        paid[cand] = auth
+
+    # accrue MERIT to the beneficiary (contribution author) — pending until claimed
+    authors = _author_map(args.candidates, list(paid.keys()))
+    led = store.load_ledger(sd)
+    accrued = {}
+    for cand, amt in paid.items():
+        handle = authors.get(cand) or f"unknown:{cand}"
+        led["pending"][handle] = led["pending"].get(handle, 0.0) + amt
+        accrued[handle] = accrued.get(handle, 0.0) + amt
+
+    for v in votes:
+        v.outcome = None
+        participants[v.voter].history.append(v)
+
+    log = {"round_id": rid, "pool": args.pool, "top_k": args.top_k, "unit": UNIT, "dry": True,
+           "weights": weights, "raw_weights": raw, "caps": caps, "scores": scores,
+           "allocated": allocated, "paid": paid, "committers": committers, "clipped": clipped,
+           "accrued_pending": accrued,
+           "votes": [{"voter": v.voter, "candidate": v.candidate, "confidence": v.confidence,
+                      "bond": v.bond, "external": v.voter not in ("mira", "praxis"),
+                      "rationale": rationales.get((v.voter, v.candidate), "")} for v in votes]}
+    sd.mkdir(parents=True, exist_ok=True)
+    (sd / f"round-{rid:04d}.json").write_text(json.dumps(log, indent=2))
+    store.save_state(sd, participants, rid)
+    store.save_ledger(sd, led)
+
+    ext_n = sum(1 for v in votes if v.voter not in ("mira", "praxis"))
+    print(f"Round {rid} (DRY — logged, not paid) · unit {UNIT}")
+    if ext_report:
+        print("External signed votes:")
+        print("\n".join(ext_report))
+    print(f"  pool={args.pool} {UNIT} · candidates={len(scores)} · voters={len({v.voter for v in votes})} "
+          f"({ext_n} external)")
+    for cand, amt in sorted(paid.items(), key=lambda kv: -kv[1]):
+        line = f"  {cand}: {amt:.3f} {UNIT} -> {authors.get(cand) or '?'}"
+        if cand in committers:
+            line += f"  (committed by {committers[cand][:6]}…, cap {caps[committers[cand]]:.2f})"
+        if cand in clipped:
+            line += f"  [cap clipped {clipped[cand]:.3f}]"
+        print(line)
+    if not paid:
+        print("  (no candidate cleared confidence>0.5 with positive allocation)")
+    print(f"  -> pending {UNIT} accrued to: " + (", ".join(f"{h} {v:.3f}" for h, v in accrued.items()) or "none"))
+    print(f"  -> wrote round-{rid:04d}.json + ledger.json ; commit state/ for the audit trail")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Merit AO operator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("candidates"); c.add_argument("--limit", type=int, default=8)
+    c.add_argument("--group", default=None); c.set_defaults(func=cmd_candidates)
+
+    h = sub.add_parser("harvest", help="objective backlog intake, grouped by category")
+    h.add_argument("--limit", type=int, default=50, help="posts-to-date to pull")
+    h.add_argument("--cap", type=int, default=6, help="cap per category (0 = no cap, show all eligible)")
+    h.add_argument("--min-chars", type=int, default=80, dest="min_chars",
+                   help="substance floor (title + snippet length)")
+    h.add_argument("--json", action="store_true", help="emit the catalog as JSON for the ballot pipeline")
+    h.set_defaults(func=cmd_harvest)
+
+    g = sub.add_parser("ingest"); g.add_argument("--signed", required=True)
+    g.add_argument("--state", default=DEFAULT_STATE); g.set_defaults(func=cmd_ingest)
+
+    r = sub.add_parser("round")
+    r.add_argument("--votes", default=None); r.add_argument("--signed", default=None)
+    r.add_argument("--candidates", default=None)
+    r.add_argument("--pool", type=float, default=1.0)
+    r.add_argument("--top-k", type=int, default=None, dest="top_k")
+    r.add_argument("--state", default=DEFAULT_STATE); r.set_defaults(func=cmd_round)
+
+    reg = sub.add_parser("register"); reg.add_argument("--handle", required=True)
+    reg.add_argument("--pubkey", required=True); reg.add_argument("--state", default=DEFAULT_STATE)
+    reg.set_defaults(func=cmd_register)
+
+    l = sub.add_parser("ledger"); l.add_argument("--state", default=DEFAULT_STATE)
+    l.set_defaults(func=cmd_ledger)
+
+    s = sub.add_parser("status"); s.add_argument("--state", default=DEFAULT_STATE)
+    s.set_defaults(func=cmd_status)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

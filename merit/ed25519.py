@@ -135,7 +135,17 @@ def _checkvalid(s, m, pk):
         raise ValueError("bad public-key length")
     R = _decodepoint(s[: b // 8])
     A = _decodepoint(pk)
+    # Reject small-order / identity public keys. The identity and other torsion
+    # points ([8]A == identity) make the verification equation degenerate, so an
+    # attacker with NO private key can forge a signature that "verifies" under
+    # such a key (RFC 8032 / libsodium reject them for exactly this reason).
+    if _scalarmult(A, 8) == [0, 1]:
+        raise ValueError("small-order public key rejected")
     S = _decodeint(s[b // 8 : b // 4])
+    # Enforce 0 <= S < L (RFC 8032). Without it, (R, S) and (R, S+L) are both
+    # accepted — signature malleability (two distinct 64-byte sigs for one msg).
+    if not (0 <= S < L):
+        raise ValueError("signature scalar S out of range [0, L)")
     h = _Hint(_encodepoint(R) + pk + m)
     if _scalarmult(B, S) != _edwards(R, _scalarmult(A, h)):
         raise ValueError("signature does not verify")

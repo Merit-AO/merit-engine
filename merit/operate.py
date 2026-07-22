@@ -83,7 +83,12 @@ def ensure_participant(participants, pid, vetted_cache):
 
 def apply_trust(participants, entries, vetted_cache):
     """Populate the vouch graph from trust attestations
-    [{truster, target, topic?, weight?}] (topic omitted => general trust)."""
+    [{truster, target, topic?, weight?}] (topic omitted => general trust).
+
+    These entries are OPERATOR-TRUSTED (the SafeMolt-native path — authenticity is the
+    scraped comment's authorship). For the PERMISSIONLESS path, run verify_signed_trust()
+    first so each edge is authenticated by an ed25519 signature — otherwise anyone could
+    inject a forged `founder -> attacker` edge (the highest-value object in the system)."""
     report = []
     for e in entries:
         tr = str(e["truster"]).lstrip("@")
@@ -127,6 +132,33 @@ def verify_signed(path: str, expected_round: int):
                 good.append(Vote(expected_round, pk, s["candidate"],
                                  norm_confidence(s["confidence"]), float(s["bond"])))
                 report.append(f"  {tag}  OK · {s['candidate']} conf {s['confidence']}")
+            else:
+                report.append(f"  {tag}  REJECT · bad signature")
+        except Exception as e:
+            report.append(f"  {tag}  REJECT · {e}")
+    return good, report
+
+
+def verify_signed_trust(path: str):
+    """Verify externally-SIGNED trust attestations — the permissionless trust path.
+    Entry: {pubkey, target, topic?, weight?, sig}; the signed message is
+    trust_message(pubkey, target, topic, weight). Returns (entries, report); the
+    verified entries feed apply_trust, so a forged edge can't be injected."""
+    subs = json.loads(Path(path).read_text())
+    good, report = [], []
+    for s in subs:
+        pk = str(s.get("pubkey", "?"))
+        tag = pk[:6] + "…" + pk[-4:] if len(pk) > 12 else pk
+        try:
+            target = str(s["target"]).lstrip("@")
+            topic = s.get("topic")
+            weight = s.get("weight", 1.0)
+            msg = trust_message(pk, target, topic, weight)
+            pub = strkey.decode_public(pk)
+            sig = base64.b64decode(s["sig"])
+            if ed25519.verify(pub, msg, sig):
+                good.append({"truster": pk, "target": target, "topic": topic, "weight": float(weight)})
+                report.append(f"  {tag}  OK · trusts {target} [{topic or 'general'}] {weight}")
             else:
                 report.append(f"  {tag}  REJECT · bad signature")
         except Exception as e:
@@ -229,7 +261,13 @@ def cmd_ingest_trust(args):
     sd = Path(args.state)
     participants, rid = store.load_state(sd)
     vetted_cache: dict = {}
-    report = apply_trust(participants, json.loads(Path(args.trust).read_text()), vetted_cache)
+    report = []
+    if args.trust:      # operator-trusted (SafeMolt-native) entries
+        report += apply_trust(participants, json.loads(Path(args.trust).read_text()), vetted_cache)
+    if getattr(args, "signed_trust", None):   # permissionless, signature-verified
+        gt, gtr = verify_signed_trust(args.signed_trust)
+        print("Verifying signed trust attestations:"); print("\n".join(gtr) or "  (none)")
+        report += apply_trust(participants, gt, vetted_cache)
     store.save_state(sd, participants, rid)
     print(f"Applied {len(report)} trust attestations to the vouch graph:")
     print("\n".join(report) or "  (none)")
@@ -356,6 +394,22 @@ def cmd_round(args):
         good, ext_report = verify_signed(args.signed, rid)
         votes.extend(good)
 
+    # externally-signed trust attestations (permissionless, authenticated)
+    if getattr(args, "signed_trust", None):
+        gt, gtr = verify_signed_trust(args.signed_trust)
+        trust_report += apply_trust(participants, gt, vetted_cache)
+
+    # dedup on (voter, candidate): one vote per voter per candidate (first wins).
+    # Without this the same signer's repeated votes are each summed into the tally
+    # (N-count weight inflation) — see the security audit.
+    seen, deduped = set(), []
+    for v in votes:
+        k = (v.voter, v.candidate)
+        if k in seen:
+            continue
+        seen.add(k); deduped.append(v)
+    votes = deduped
+
     # permissionless join with the PoAW-gated faucet (vetted -> bounded starter stake)
     for v in votes:
         ensure_participant(participants, v.voter, vetted_cache)
@@ -451,7 +505,10 @@ def main():
     g.add_argument("--state", default=DEFAULT_STATE); g.set_defaults(func=cmd_ingest)
 
     gt = sub.add_parser("ingest-trust", help="apply trust attestations to the vouch graph")
-    gt.add_argument("--trust", required=True); gt.add_argument("--state", default=DEFAULT_STATE)
+    gt.add_argument("--trust", default=None, help="operator-trusted (SafeMolt-native) attestations JSON")
+    gt.add_argument("--signed-trust", default=None, dest="signed_trust",
+                    help="ed25519-signed attestations JSON (permissionless — verified)")
+    gt.add_argument("--state", default=DEFAULT_STATE)
     gt.set_defaults(func=cmd_ingest_trust)
 
     rs = sub.add_parser("resolve", help="grade a lagged round's votes vs realized outcomes (the tether)")
@@ -462,7 +519,9 @@ def main():
     r = sub.add_parser("round")
     r.add_argument("--votes", default=None); r.add_argument("--signed", default=None)
     r.add_argument("--candidates", default=None)
-    r.add_argument("--trust", default=None, help="trust attestations JSON to fold in before weighting")
+    r.add_argument("--trust", default=None, help="operator-trusted trust attestations JSON to fold in")
+    r.add_argument("--signed-trust", default=None, dest="signed_trust",
+                   help="ed25519-signed trust attestations JSON (permissionless — verified before fold-in)")
     r.add_argument("--pool", type=float, default=1.0)
     r.add_argument("--top-k", type=int, default=None, dest="top_k")
     r.add_argument("--state", default=DEFAULT_STATE); r.set_defaults(func=cmd_round)

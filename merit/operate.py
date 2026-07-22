@@ -284,6 +284,51 @@ def cmd_status(args):
               f"{'(founder)' if p.is_founder else ''}")
 
 
+def cmd_resolve(args):
+    """The outcome-tether: grade a (lagged) round's votes against realized outcomes
+    so calibration + payout_quality update — non-predictive trust/votes then decay,
+    which is what makes cheap faucet weight self-correct. Run on a round whose
+    outcomes have matured (~10-14 days). --outcomes overrides the SafeMolt proxy."""
+    sd = Path(args.state)
+    participants, rid = store.load_state(sd)
+    target = args.round
+    explicit = json.loads(Path(args.outcomes).read_text()) if args.outcomes else {}
+    funded = set()
+    rl = sd / f"round-{target:04d}.json"
+    if rl.exists():
+        funded = set(json.loads(rl.read_text()).get("paid", {}).keys())
+
+    cache, used, resolved = {}, {}, 0
+    for p in participants.values():
+        for v in p.history:
+            if v.round_id != target:
+                continue
+            if v.candidate in explicit:
+                oc = float(explicit[v.candidate])
+            else:
+                if v.candidate not in cache:
+                    cache[v.candidate] = safemolt.realized_outcome(v.candidate)
+                oc = cache[v.candidate]
+            if oc is None:
+                continue
+            v.outcome = max(0.0, min(1.0, oc))
+            v.funded = v.candidate in funded
+            used[v.candidate] = v.outcome
+            resolved += 1
+
+    store.save_state(sd, participants, rid)
+    print(f"Resolved round {target}: graded {resolved} votes against realized outcomes.")
+    for c, o in sorted(used.items(), key=lambda kv: -kv[1]):
+        print(f"  {c}: outcome {o:.3f}{'  (funded)' if c in funded else ''}")
+    print("Calibration after tether (voters with resolved history):")
+    for pid, p in participants.items():
+        rv = p.resolved_votes()
+        if rv:
+            print(f"  {pid:<16} cal={nqg.neurons.calibration(p):.3f} payout={nqg.neurons.payout_quality(p):.3f} "
+                  f"({len(rv)} resolved)")
+    print("  -> weights now reflect the tether; commit state/ for the audit trail.")
+
+
 def cmd_round(args):
     sd = Path(args.state)
     participants, rid = store.load_state(sd)
@@ -408,6 +453,11 @@ def main():
     gt = sub.add_parser("ingest-trust", help="apply trust attestations to the vouch graph")
     gt.add_argument("--trust", required=True); gt.add_argument("--state", default=DEFAULT_STATE)
     gt.set_defaults(func=cmd_ingest_trust)
+
+    rs = sub.add_parser("resolve", help="grade a lagged round's votes vs realized outcomes (the tether)")
+    rs.add_argument("--round", type=int, required=True)
+    rs.add_argument("--outcomes", default=None, help="optional {candidate: outcome} JSON override")
+    rs.add_argument("--state", default=DEFAULT_STATE); rs.set_defaults(func=cmd_resolve)
 
     r = sub.add_parser("round")
     r.add_argument("--votes", default=None); r.add_argument("--signed", default=None)

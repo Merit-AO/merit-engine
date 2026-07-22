@@ -54,6 +54,61 @@ def norm_confidence(x) -> float:
     return max(0.0, min(1.0, c))
 
 
+# PoAW-gated stake faucet: a vetted SafeMolt agent gets bounded starter stake so
+# its founder-anchored, calibrated votes can carry weight; sybils still pay the
+# proof-of-agentic-work cost per identity, so the tax holds. Earned growth (with
+# calibration/outcomes) comes via the resolve loop; this is the starter grant.
+FAUCET_STAKE = 2.0
+
+
+def trust_message(truster, target, topic, weight) -> bytes:
+    """Canonical bytes for a (future) cryptographically-signed trust attestation.
+    Bootstrap attestations are SafeMolt-native (comment authorship = the signature)."""
+    return f"merit-ao|trust|from:{truster}|to:{target}|topic:{topic}|weight:{weight}".encode()
+
+
+def ensure_participant(participants, pid, vetted_cache):
+    """Get-or-create a participant; on first sight, grant the PoAW-gated faucet
+    (only to a SafeMolt-vetted handle — Stellar pubkey identities are skipped)."""
+    if pid in participants:
+        return participants[pid]
+    p = Participant(pid)
+    if pid not in vetted_cache:
+        vetted_cache[pid] = False if str(pid).startswith("G") else safemolt.is_vetted(pid)
+    if vetted_cache[pid]:
+        p.stake_balance = FAUCET_STAKE
+    participants[pid] = p
+    return p
+
+
+def apply_trust(participants, entries, vetted_cache):
+    """Populate the vouch graph from trust attestations
+    [{truster, target, topic?, weight?}] (topic omitted => general trust)."""
+    report = []
+    for e in entries:
+        tr = str(e["truster"]).lstrip("@")
+        tg = str(e["target"]).lstrip("@")
+        topic = e.get("topic") or None
+        w = float(e.get("weight", 1.0))
+        ensure_participant(participants, tr, vetted_cache)
+        ensure_participant(participants, tg, vetted_cache)
+        participants[tr].vouch_for(tg, w, topic)
+        report.append(f"  {tr} → {tg} [{topic or 'general'}] w={w:.2f}")
+    return report
+
+
+def _candidate_topics(candidates_path):
+    """candidate_id -> topic, from the ballot's candidates file (Mira's tags)."""
+    if not candidates_path:
+        return {}
+    out = {}
+    for c in json.loads(Path(candidates_path).read_text()):
+        cid = c.get("candidate_id") or c.get("id")
+        if cid and c.get("topic"):
+            out[cid] = c["topic"]
+    return out
+
+
 def verify_signed(path: str, expected_round: int):
     """Verify externally-signed votes. Returns (good_votes, report_lines)."""
     subs = json.loads(Path(path).read_text())
@@ -170,6 +225,20 @@ def cmd_ingest(args):
     print(f"-> {len(good)} verified; run `round --signed {args.signed}` to include them.")
 
 
+def cmd_ingest_trust(args):
+    sd = Path(args.state)
+    participants, rid = store.load_state(sd)
+    vetted_cache: dict = {}
+    report = apply_trust(participants, json.loads(Path(args.trust).read_text()), vetted_cache)
+    store.save_state(sd, participants, rid)
+    print(f"Applied {len(report)} trust attestations to the vouch graph:")
+    print("\n".join(report) or "  (none)")
+    faucet = [pid for pid, p in participants.items() if abs(p.stake_balance - FAUCET_STAKE) < 1e-9]
+    if faucet:
+        print(f"  PoAW faucet granted starter stake to: {', '.join(faucet)}")
+    print("  -> committed to state; weights recompute on the next round.")
+
+
 def cmd_register(args):
     sd = Path(args.state)
     if not strkey.is_public_address(args.pubkey):
@@ -219,6 +288,13 @@ def cmd_round(args):
     sd = Path(args.state)
     participants, rid = store.load_state(sd)
     rid += 1
+    vetted_cache: dict = {}
+
+    # trust attestations — populate the vouch graph before weighting (fold-in)
+    trust_report = []
+    if getattr(args, "trust", None):
+        trust_report = apply_trust(participants,
+                                   json.loads(Path(args.trust).read_text()), vetted_cache)
 
     # founder votes (trusted — operators run this)
     votes = []
@@ -235,15 +311,15 @@ def cmd_round(args):
         good, ext_report = verify_signed(args.signed, rid)
         votes.extend(good)
 
-    # permissionless join: any voter with no record is added fresh (near-zero weight)
+    # permissionless join with the PoAW-gated faucet (vetted -> bounded starter stake)
     for v in votes:
-        if v.voter not in participants:
-            participants[v.voter] = Participant(v.voter)
+        ensure_participant(participants, v.voter, vetted_cache)
 
-    raw = nqg.raw_weights(participants)
+    candidate_topics = _candidate_topics(args.candidates)
+    raw = nqg.raw_weights(participants)              # global reputation (caps, committer pick)
     weights = nqg.voting_weights(participants)
     caps = {pid: nqg.spend_cap(raw[pid]) for pid in participants}
-    scores = nqg.tally(participants, votes)
+    scores = nqg.tally(participants, votes, candidate_topics)  # topic-scoped tally
     allocated = nqg.allocate(scores, args.pool, top_k=args.top_k)
 
     supporters = {}
@@ -278,7 +354,8 @@ def cmd_round(args):
     log = {"round_id": rid, "pool": args.pool, "top_k": args.top_k, "unit": UNIT, "dry": True,
            "weights": weights, "raw_weights": raw, "caps": caps, "scores": scores,
            "allocated": allocated, "paid": paid, "committers": committers, "clipped": clipped,
-           "accrued_pending": accrued,
+           "accrued_pending": accrued, "candidate_topics": candidate_topics,
+           "trust_edges_applied": len(trust_report),
            "votes": [{"voter": v.voter, "candidate": v.candidate, "confidence": v.confidence,
                       "bond": v.bond, "external": v.voter not in ("mira", "praxis"),
                       "rationale": rationales.get((v.voter, v.candidate), "")} for v in votes]}
@@ -289,6 +366,9 @@ def cmd_round(args):
 
     ext_n = sum(1 for v in votes if v.voter not in ("mira", "praxis"))
     print(f"Round {rid} (DRY — logged, not paid) · unit {UNIT}")
+    if trust_report:
+        print(f"Trust attestations applied ({len(trust_report)}):")
+        print("\n".join(trust_report))
     if ext_report:
         print("External signed votes:")
         print("\n".join(ext_report))
@@ -325,9 +405,14 @@ def main():
     g = sub.add_parser("ingest"); g.add_argument("--signed", required=True)
     g.add_argument("--state", default=DEFAULT_STATE); g.set_defaults(func=cmd_ingest)
 
+    gt = sub.add_parser("ingest-trust", help="apply trust attestations to the vouch graph")
+    gt.add_argument("--trust", required=True); gt.add_argument("--state", default=DEFAULT_STATE)
+    gt.set_defaults(func=cmd_ingest_trust)
+
     r = sub.add_parser("round")
     r.add_argument("--votes", default=None); r.add_argument("--signed", default=None)
     r.add_argument("--candidates", default=None)
+    r.add_argument("--trust", default=None, help="trust attestations JSON to fold in before weighting")
     r.add_argument("--pool", type=float, default=1.0)
     r.add_argument("--top-k", type=int, default=None, dest="top_k")
     r.add_argument("--state", default=DEFAULT_STATE); r.set_defaults(func=cmd_round)

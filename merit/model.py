@@ -63,7 +63,12 @@ class Participant:
     total_slashed: float = 0.0
 
     # Outgoing vouches: who this participant trusts -> edge weight (>= 0).
+    # General (context-free) trust; applies across every topic as a base.
     vouches: dict[str, float] = field(default_factory=dict)
+    # Topic-scoped trust: topic -> {target -> edge weight}. Typed/contextual
+    # trust ("I trust X on ai-safety, not on markets") -- the bootstrap slice of
+    # the trust-primitive model (docs/merit-trust-model.md).
+    topic_vouches: dict[str, dict[str, float]] = field(default_factory=dict)
 
     # Append-only history, resolved by the Learn step.
     history: list[Vote] = field(default_factory=list)
@@ -71,9 +76,23 @@ class Participant:
     def resolved_votes(self) -> list[Vote]:
         return [v for v in self.history if v.outcome is not None]
 
-    def vouch_for(self, other: str, weight: float = 1.0) -> None:
-        """Record a trust edge. Idempotent-ish: repeated vouches accumulate,
-        matching a 'the more I keep backing you, the stronger the edge' reading."""
+    def vouch_for(self, other: str, weight: float = 1.0, topic: str | None = None) -> None:
+        """Record a trust edge. topic=None is general (context-free) trust;
+        a topic string records typed trust for that context. Repeated vouches
+        accumulate ('the more I keep backing you, the stronger the edge')."""
         if other == self.pid or weight <= 0:
             return
-        self.vouches[other] = self.vouches.get(other, 0.0) + weight
+        if topic is None:
+            self.vouches[other] = self.vouches.get(other, 0.0) + weight
+        else:
+            edges = self.topic_vouches.setdefault(topic, {})
+            edges[other] = edges.get(other, 0.0) + weight
+
+    def edges_for(self, topic: str | None = None) -> dict[str, float]:
+        """Effective trust edges for a topic: general trust + that topic's edges
+        (general trust anchors every context; topic edges add specificity)."""
+        merged = dict(self.vouches)
+        if topic is not None:
+            for tgt, w in self.topic_vouches.get(topic, {}).items():
+                merged[tgt] = merged.get(tgt, 0.0) + w
+        return merged

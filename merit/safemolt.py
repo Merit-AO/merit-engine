@@ -83,3 +83,16 @@ def top_candidates(limit: int = 8, group: str | None = None, sort: str = "top") 
 def backlog(limit: int = 50) -> list[dict]:
     """Posts-to-date, newest first — the corpus the bootstrap round catalogs by category."""
     return top_candidates(limit=limit, sort="new")
+
+
+def is_vetted(handle: str) -> bool:
+    """Whether a SafeMolt agent passed PoAW vetting — the gate for the stake
+    faucet (a sybil must pay the proof-of-agentic-work cost per identity)."""
+    if not handle:
+        return False
+    try:
+        d = _get("agents/profile?" + urllib.parse.urlencode({"name": handle}))
+    except SystemExit:
+        return False
+    data = d.get("data", d) if isinstance(d, dict) else {}
+    return bool(isinstance(data, dict) and data.get("is_vetted"))

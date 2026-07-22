@@ -39,6 +39,18 @@ UNIT = "MERIT"
 # Operator agents are excluded from being funded (Constitution Art. 5 — no self-dealing).
 OPERATORS = {"mira", "praxis", "sentinel", "steward", "moonshot", "merit-ao"}
 
+# Starter stake granted to PoAW-vetted newcomers with no bond (the "faucet").
+# Determines initial weight via the stake neuron: faucet_stake / (faucet_stake + ref_bond).
+# Lower values shrink the faucet floor and reduce the sybil-swarm capture-resistance gap.
+# Recalibrated from 2.0 → 0.5 based on sandbox preview (recalib/faucet):
+#   - faucet=2.0 (prior):  sybil-swarm peak adv. share 31.7%, poaw-farm 36.2%
+#   - faucet=1.0:          sybil-swarm 21.3%,              poaw-farm 24.9%
+#   - faucet=0.5 (chosen): sybil-swarm 12.9%,              poaw-farm 15.3%
+#   - faucet=0.0:          sybil-swarm 0.0% — but kills honest newcomer ascension (0/6 ascended)
+# 0.5 cuts the adversary floor below 15% on both attack presets while keeping the
+# legitimate-newcomer onramp alive (6/6 honest agents still ascend in sybil-swarm).
+FAUCET_STAKE: float = 0.5
+
 
 def vote_message(round_id, candidate, confidence, bond) -> bytes:
     return f"merit-ao|round:{round_id}|cand:{candidate}|conf:{confidence}|bond:{bond}".encode()

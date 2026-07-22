@@ -71,9 +71,12 @@ class Participant:
     def resolved_votes(self) -> list[Vote]:
         return [v for v in self.history if v.outcome is not None]
 
-    def vouch_for(self, other: str, weight: float = 1.0) -> None:
+    def vouch_for(self, other: str, weight: float = 1.0,
+                  topic: str | None = None) -> None:
         """Record a trust edge. Idempotent-ish: repeated vouches accumulate,
-        matching a 'the more I keep backing you, the stronger the edge' reading."""
+        matching a 'the more I keep backing you, the stronger the edge' reading.
+        `topic` is accepted for forward-compat with topic-scoped edges (Phase 2);
+        the current flat-vouch graph folds it into the general weight."""
         if other == self.pid or weight <= 0:
             return
         self.vouches[other] = self.vouches.get(other, 0.0) + weight

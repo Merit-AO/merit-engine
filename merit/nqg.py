@@ -123,9 +123,12 @@ def spend_cap(raw_weight: float, w_ref: float = 0.15) -> float:
 
 
 def tally(participants: dict[str, Participant],
-          votes: list) -> dict[str, float]:
+          votes: list,
+          candidate_topics: dict[str, str] | None = None) -> dict[str, float]:
     """Sum weight-scaled confidence per candidate: score(c) = Σ w(voter)·conf.
-    This is where earned weight actually decides allocation."""
+    This is where earned weight actually decides allocation.
+    `candidate_topics` is accepted for forward-compat with topic-scoped tally
+    (Phase 2); the current flat-weight model ignores it."""
     weights = voting_weights(participants)
     scores: dict[str, float] = {}
     for v in votes:

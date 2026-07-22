@@ -36,7 +36,8 @@ def _p_to_dict(p: Participant) -> dict:
         "pid": p.pid, "is_founder": p.is_founder, "is_human": p.is_human,
         "competence": p.competence, "reasoning_survival": p.reasoning_survival,
         "stake_balance": p.stake_balance, "total_slashed": p.total_slashed,
-        "vouches": p.vouches, "history": [_vote_to_dict(v) for v in p.history],
+        "vouches": p.vouches, "topic_vouches": p.topic_vouches,
+        "history": [_vote_to_dict(v) for v in p.history],
     }
 
 
@@ -48,6 +49,7 @@ def _p_from_dict(d: dict) -> Participant:
                     stake_balance=d.get("stake_balance", 0.0),
                     total_slashed=d.get("total_slashed", 0.0))
     p.vouches = dict(d.get("vouches", {}))
+    p.topic_vouches = {t: dict(edges) for t, edges in d.get("topic_vouches", {}).items()}
     p.history = [_vote_from_dict(v) for v in d.get("history", [])]
     return p
 

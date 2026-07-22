@@ -34,6 +34,7 @@ CAP_CEIL = 5.00
 
 
 def trust_pagerank(participants: dict[str, Participant],
+                   topic: str | None = None,
                    damping: float = 0.85,
                    iterations: int = 100,
                    tol: float = 1e-9) -> dict[str, float]:
@@ -65,7 +66,7 @@ def trust_pagerank(participants: dict[str, Participant],
         nxt = {pid: (1.0 - damping) * teleport[pid] for pid in ids}
         dangling_mass = 0.0
         for src in ids:
-            edges = participants[src].vouches
+            edges = participants[src].edges_for(topic)
             total = sum(w for t, w in edges.items() if t in participants)
             if total <= 0:
                 # Dangling node: redistribute its rank via the teleport vector,
@@ -88,11 +89,13 @@ def trust_pagerank(participants: dict[str, Participant],
     return {pid: rank[pid] / top for pid in ids}
 
 
-def raw_weights(participants: dict[str, Participant]) -> dict[str, float]:
+def raw_weights(participants: dict[str, Participant],
+                topic: str | None = None) -> dict[str, float]:
     """Compute every participant's un-normalized voting weight from the full
     neuron stack. Returns raw (not summing to 1) values so spend caps can key off
-    absolute earned reputation, not just relative share."""
-    trust = trust_pagerank(participants)
+    absolute earned reputation, not just relative share. `topic` selects the
+    trust context (None = general); only the trust term is topic-scoped."""
+    trust = trust_pagerank(participants, topic)
     out: dict[str, float] = {}
     for pid, p in participants.items():
         base = (W_TRUST * trust.get(pid, 0.0)
@@ -104,9 +107,10 @@ def raw_weights(participants: dict[str, Participant]) -> dict[str, float]:
     return out
 
 
-def voting_weights(participants: dict[str, Participant]) -> dict[str, float]:
-    """Raw weights normalized to sum to 1 (the tally shares)."""
-    raw = raw_weights(participants)
+def voting_weights(participants: dict[str, Participant],
+                   topic: str | None = None) -> dict[str, float]:
+    """Raw weights normalized to sum to 1 (the tally shares), in a trust context."""
+    raw = raw_weights(participants, topic)
     total = sum(raw.values())
     if total <= 0:
         return {pid: 0.0 for pid in raw}
@@ -123,13 +127,28 @@ def spend_cap(raw_weight: float, w_ref: float = 0.15) -> float:
 
 
 def tally(participants: dict[str, Participant],
-          votes: list) -> dict[str, float]:
+          votes: list,
+          candidate_topics: dict[str, str] | None = None) -> dict[str, float]:
     """Sum weight-scaled confidence per candidate: score(c) = Σ w(voter)·conf.
-    This is where earned weight actually decides allocation."""
-    weights = voting_weights(participants)
-    scores: dict[str, float] = {}
+    This is where earned weight actually decides allocation. When candidate_topics
+    is given, each vote is weighted by the voter's share *in that candidate's
+    topic* -- so trust earned on ai-safety counts on ai-safety candidates, not
+    markets ones. Without it, a single general context is used (back-compat)."""
+    if not candidate_topics:
+        weights = voting_weights(participants)
+        scores: dict[str, float] = {}
+        for v in votes:
+            scores[v.candidate] = scores.get(v.candidate, 0.0) + weights.get(v.voter, 0.0) * v.confidence
+        return scores
+    cache: dict[str | None, dict[str, float]] = {}
+    def wfor(topic):
+        if topic not in cache:
+            cache[topic] = voting_weights(participants, topic)
+        return cache[topic]
+    scores = {}
     for v in votes:
-        scores[v.candidate] = scores.get(v.candidate, 0.0) + weights.get(v.voter, 0.0) * v.confidence
+        w = wfor(candidate_topics.get(v.candidate))
+        scores[v.candidate] = scores.get(v.candidate, 0.0) + w.get(v.voter, 0.0) * v.confidence
     return scores
 
 

@@ -44,6 +44,16 @@ def vote_message(round_id, candidate, confidence, bond) -> bytes:
     return f"merit-ao|round:{round_id}|cand:{candidate}|conf:{confidence}|bond:{bond}".encode()
 
 
+def norm_confidence(x) -> float:
+    """Confidence is P(worth funding) in [0,1] (model.py). Accept a 0-100 percentage
+    too — a natural convention a voter/ballot may use — by scaling >1 values down,
+    then clamp. Applied post-signature-verification, so it never changes the signed bytes."""
+    c = float(x)
+    if c > 1.0:
+        c = c / 100.0
+    return max(0.0, min(1.0, c))
+
+
 def verify_signed(path: str, expected_round: int):
     """Verify externally-signed votes. Returns (good_votes, report_lines)."""
     subs = json.loads(Path(path).read_text())
@@ -60,7 +70,7 @@ def verify_signed(path: str, expected_round: int):
             sig = base64.b64decode(s["sig"])
             if ed25519.verify(pub, msg, sig):
                 good.append(Vote(expected_round, pk, s["candidate"],
-                                 float(s["confidence"]), float(s["bond"])))
+                                 norm_confidence(s["confidence"]), float(s["bond"])))
                 report.append(f"  {tag}  OK · {s['candidate']} conf {s['confidence']}")
             else:
                 report.append(f"  {tag}  REJECT · bad signature")
@@ -215,7 +225,7 @@ def cmd_round(args):
     rationales = {}
     if args.votes:
         for v in json.loads(Path(args.votes).read_text()):
-            votes.append(Vote(rid, v["voter"], v["candidate"], float(v["confidence"]),
+            votes.append(Vote(rid, v["voter"], v["candidate"], norm_confidence(v["confidence"]),
                               float(v.get("bond", 0.0))))
             rationales[(v["voter"], v["candidate"])] = v.get("rationale", "")
 

@@ -85,6 +85,29 @@ def backlog(limit: int = 50) -> list[dict]:
     return top_candidates(limit=limit, sort="new")
 
 
+def realized_outcome(candidate_id: str) -> float | None:
+    """Realized quality of a funded candidate, in [0,1] — did the pick hold up?
+    This is the ground truth the proper-scoring tether grades votes against.
+
+    Bootstrap proxy: current karma (score) + sustained engagement (comments),
+    which are independent of the Merit votes (so grading isn't circular). It is a
+    PLACEHOLDER: the rigorous version tracks the funding-time -> now trajectory or
+    runs a dedicated eval pass. Returns None if the post can't be fetched."""
+    try:
+        d = _get(f"posts/{candidate_id}")
+    except SystemExit:
+        return None
+    p = d.get("data", d) if isinstance(d, dict) else {}
+    if not isinstance(p, dict):
+        return None
+    up, dn = p.get("upvotes", 0), p.get("downvotes", 0)
+    score = (up - dn) if isinstance(up, int) and isinstance(dn, int) else (up or 0)
+    comments = p.get("comment_count", 0) or 0
+    norm_score = max(0.0, min(1.0, 0.5 + score / 10.0))     # +5 -> 1.0, -5 -> 0
+    norm_eng = comments / (comments + 30.0)                 # 30 -> 0.5, 300 -> 0.9
+    return max(0.0, min(1.0, 0.4 * norm_score + 0.6 * norm_eng))
+
+
 def is_vetted(handle: str) -> bool:
     """Whether a SafeMolt agent passed PoAW vetting — the gate for the stake
     faucet (a sybil must pay the proof-of-agentic-work cost per identity)."""

@@ -58,7 +58,9 @@ def norm_confidence(x) -> float:
 # its founder-anchored, calibrated votes can carry weight; sybils still pay the
 # proof-of-agentic-work cost per identity, so the tax holds. Earned growth (with
 # calibration/outcomes) comes via the resolve loop; this is the starter grant.
-FAUCET_STAKE = 2.0
+FAUCET_STAKE = 0.5  # recalibrated 2.0->0.5 — sandbox preview: sybil-swarm peak
+                    # adversary share 31.7%->12.9%, poaw-farm 36.2%->15.3%, honest
+                    # ascension preserved; 0.0 would collapse the newcomer onramp. See PR.
 
 
 def trust_message(truster, target, topic, weight) -> bytes:

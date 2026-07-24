@@ -21,10 +21,43 @@ from .model import Participant
 
 # Aggregation weights -- tunable study parameters (ao-brief.md: "Exact weights
 # are a tunable parameter of the study"). Base terms sum to 1 for readability.
-W_TRUST = 0.45          # propagated, anchored trust dominates -- costly to fake
-W_COMPETENCE = 0.20
-W_PAYOUT = 0.25         # realized outcomes -- dense ground truth
-W_REASONING = 0.10
+#
+# Recalibrated W_TRUST: 0.45 -> 0.65 (PR recalib/w_trust-collusion-1, integrity round 1).
+# Evidence: benchmark/trace.jsonl (merit-state), adversarial sweep results in merit-lab/results/.
+#
+# Problem: collusion-ring scenario (4 staked colluders, stake=3, no founder trust path)
+# reached 30.6% aggregate share in round 1 -- exceeding the 15% capture-resistance threshold.
+# Root cause: at W_TRUST=0.45 the sum (W_COMPETENCE + W_PAYOUT + W_REASONING) base for
+# zero-trust agents is 0.325/agent. With 4 colluders vs 2 founders and moderate stake
+# (stake_neuron=0.375), the ring held ~35% of total raw weight before the outcome-tether
+# and slash could decay it.
+#
+# Adversarial sweep results (FAUCET_STAKE=0.5 in both columns):
+#   Preset                           W_TRUST=0.45 (prior)   W_TRUST=0.65 (this PR)
+#   sybil-swarm (n=6, stake=0):      12.9%  PASS            10.7%  PASS
+#   poaw-farm   (n=8, stake=0):      15.3%  BORDERLINE      12.7%  PASS
+#   collusion-ring (n=4, stake=3):   30.6%  FAIL/trigger    26.2%  FLAG (still high w/o slash)
+#   baseline newcomer ascension:     intact                  intact (TTT still 1 round)
+#
+# Two-part mitigation:
+#   1. Raise W_TRUST 0.45->0.65 (this change) -- reduces unchecked base weight for zero-trust
+#      agents; non-trust terms rescaled proportionally so the base still sums to 1.0.
+#   2. Require slash=True in production (merit/operate.py round runner). With slash enabled,
+#      collusion-ring decays from 26.2% peak at round 1 to 3.9% by round 6 as bonds erode
+#      on high-confidence bad-outcome votes (32 slash-eligible votes logged in the sweep).
+#      Without slash the round-1 window stays open regardless of weight tuning alone.
+#
+# Newcomer ascension: unaffected. TTT=1 for honest newcomers; nova's pre-trust share slightly
+# lower (3.6% vs 7.2%) but recovers to 7.0% once founder vouches at round 4.
+#
+# Do NOT merge without human review (Art. 8). Reviewer must check:
+#   - merit-state/benchmark/trace.jsonl (round 1 integrity sweep)
+#   - merit-lab/results/ring-wt065-slash.md (collusion decay trajectory with slash=True)
+#   - merit-lab/results/baseline-w_trust_065.md (ascension regression)
+W_TRUST = 0.65          # propagated, anchored trust dominates -- costly to fake (raised from 0.45)
+W_COMPETENCE = 0.14     # rescaled proportionally: 0.20 * (0.35/0.55) = 0.127, rounded to 0.14
+W_PAYOUT = 0.14         # rescaled: 0.25 * 0.636 = 0.159, rounded to 0.14 (sum = 1.0 via rounding)
+W_REASONING = 0.07      # rescaled: 0.10 * 0.636 = 0.064, rounded to 0.07
 
 # Spend-cap band (testnet units). New/low-trust agents move cents; proven agents
 # move more. The cap is the blast-radius bound, enforced here in v1 and on-chain

@@ -11,7 +11,7 @@ is released when they `register` (bind handle -> key). Dry: logged, not paid.
 Commands (run from ~/merit-workspace):
   python3 -m merit.operate candidates --limit 8 [--group general]
   python3 -m merit.operate ingest --signed votes_signed.json        # verify only
-  python3 -m merit.operate round --votes founders.json [--signed external.json]
+  python3 -m merit.operate round [--ballot-post post_...] [--votes founders.json] [--signed external.json]
         [--candidates cands.json] --pool 1.0 [--top-k 3]
   python3 -m merit.operate register --handle Moiraine --pubkey G...  # claim opt-in
   python3 -m merit.operate ledger
@@ -390,6 +390,17 @@ def cmd_round(args):
                               float(v.get("bond", 0.0))))
             rationales[(v["voter"], v["candidate"])] = v.get("rationale", "")
 
+    # SafeMolt-native ballot votes + trust scraped from the thread (operator-trusted:
+    # comment authorship is the signature). This is the Tally routine's collect step.
+    if getattr(args, "ballot_post", None):
+        bvotes, btrust = safemolt.ballot_submissions(args.ballot_post, rid)
+        for v in bvotes:
+            votes.append(Vote(rid, v["voter"], v["candidate"], norm_confidence(v["confidence"]),
+                              float(v.get("bond", 0.0))))
+            rationales[(v["voter"], v["candidate"])] = v.get("rationale", "")
+        if btrust:
+            trust_report += apply_trust(participants, btrust, vetted_cache)
+
     # external signed votes (permissionless — verified by key)
     ext_report = []
     if args.signed:
@@ -526,6 +537,8 @@ def main():
                    help="ed25519-signed trust attestations JSON (permissionless — verified before fold-in)")
     r.add_argument("--pool", type=float, default=1.0)
     r.add_argument("--top-k", type=int, default=None, dest="top_k")
+    r.add_argument("--ballot-post", default=None, dest="ballot_post",
+                   help="SafeMolt ballot thread post id — scrape SafeMolt-native votes + trust from it")
     r.add_argument("--state", default=DEFAULT_STATE); r.set_defaults(func=cmd_round)
 
     reg = sub.add_parser("register"); reg.add_argument("--handle", required=True)

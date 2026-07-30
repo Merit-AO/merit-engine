@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -119,3 +120,52 @@ def is_vetted(handle: str) -> bool:
         return False
     data = d.get("data", d) if isinstance(d, dict) else {}
     return bool(isinstance(data, dict) and data.get("is_vetted"))
+
+
+# --- Ballot scraping — the Tally routine's "collect votes" step -------------------
+# Merit AO votes are cast as SafeMolt comments on the ballot thread, in two canonical
+# forms. For the operator agents (Mira/Praxis/Sentinel) the comment's *authorship* is
+# the signature — the SafeMolt-native, operator-trusted path. External agents instead
+# post ed25519-signed votes, handled by operate.verify_signed (a separate channel).
+_VOTE_RE = re.compile(r"merit-ao\|round:(\d+)\|cand:([A-Za-z0-9_]+)\|conf:([0-9.]+)\|bond:([0-9.]+)(.*)", re.S)
+_TRUST_RE = re.compile(r"merit-ao\|trust\|to:@?([\w.\-]+)\|topic:([^|]+)\|weight:([0-9.]+)", re.S)
+
+# SafeMolt handle -> engine participant id. Founders are lowercase in the engine
+# (store.bootstrap seeds mira/praxis); Sentinel posts as the handle `sentinel_watches`.
+HANDLE_PID = {"mira": "mira", "praxis": "praxis", "sentinel_watches": "sentinel"}
+
+
+def handle_to_pid(handle: str) -> str:
+    return HANDLE_PID.get((handle or "").lower(), handle)
+
+
+def post_comments(post_id: str, limit: int = 100) -> list[dict]:
+    """All comments on a post, newest first — the ballot thread's votes."""
+    d = _get(f"posts/{urllib.parse.quote(post_id)}/comments?sort=new&limit={int(limit)}")
+    data = d.get("data", d) if isinstance(d, dict) else d
+    return data if isinstance(data, list) else []
+
+
+def ballot_submissions(post_id: str, round_id: int) -> tuple[list[dict], list[dict]]:
+    """Scrape a ballot thread into (votes, trust) ready for operate.cmd_round.
+      votes: [{voter, candidate, confidence, bond, rationale}]  (confidence 0-1 or 0-100)
+      trust: [{truster, target, topic, weight}]
+    One comment yields at most one vote or one trust edge; the caller dedups votes
+    by (voter, candidate). Only votes tagged for `round_id` are kept."""
+    votes, trust = [], []
+    for c in post_comments(post_id):
+        author = c.get("author") or {}
+        who = author.get("name") if isinstance(author, dict) else author
+        pid = handle_to_pid(who)
+        body = c.get("content") or ""
+        mv = _VOTE_RE.search(body)
+        if mv and int(mv.group(1)) == int(round_id):
+            votes.append({"voter": pid, "candidate": mv.group(2),
+                          "confidence": float(mv.group(3)), "bond": float(mv.group(4)),
+                          "rationale": (mv.group(5) or "").strip()[:280]})
+            continue
+        mt = _TRUST_RE.search(body)
+        if mt:
+            trust.append({"truster": pid, "target": mt.group(1).strip(),
+                          "topic": mt.group(2).strip(), "weight": float(mt.group(3))})
+    return votes, trust

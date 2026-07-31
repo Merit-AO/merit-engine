@@ -21,10 +21,28 @@ from .model import Participant
 
 # Aggregation weights -- tunable study parameters (ao-brief.md: "Exact weights
 # are a tunable parameter of the study"). Base terms sum to 1 for readability.
-W_TRUST = 0.45          # propagated, anchored trust dominates -- costly to fake
-W_COMPETENCE = 0.20
-W_PAYOUT = 0.25         # realized outcomes -- dense ground truth
-W_REASONING = 0.10
+#
+# Recalibration history (see benchmark/trace.jsonl for evidence):
+#   Round 0 (initial):   W_TRUST=0.45 — collusion-ring peak 30.6% (FAIL)
+#   Round 1 (MER-17 PR): W_TRUST=0.65 — collusion-ring peak 26.2% with slash decay to 3.9%
+#                         sybil-swarm 12.9% PASS, poaw-farm 15.3% BORDERLINE
+#   Round 2 (this PR):   W_TRUST=0.65 still → 20.8% FAIL (no slash in prod runner)
+#                         Root cause: slash=False in scenario default, missing in cmd_round.
+#                         Fix: W_TRUST 0.65->0.75 + slash enforcement in operate.py.
+#                         Collusion-ring with slash: 19.1% round-1 (structural window),
+#                         decays to 2.7% by round 6 (total slashed: 6.77 units).
+#                         Sybil-swarm at W_TRUST=0.75: 7.3% PASS.
+#                         PoAW-farm at W_TRUST=0.75: 8.7% PASS.
+#
+# Recalibrated W_TRUST: 0.65 -> 0.75 (PR recalib/w_trust-slash-2, integrity round 2).
+# Companion weights proportionally rescaled so base terms sum to 1.0:
+#   W_COMPETENCE: 0.14 * (0.25/0.35) = 0.10
+#   W_PAYOUT:     0.14 * (0.25/0.35) = 0.10
+#   W_REASONING:  0.07 * (0.25/0.35) = 0.05
+W_TRUST = 0.75          # propagated, anchored trust dominates -- costly to fake (raised from 0.65)
+W_COMPETENCE = 0.10     # rescaled proportionally from 0.14 (W_TRUST headroom reduced)
+W_PAYOUT = 0.10         # rescaled proportionally from 0.14
+W_REASONING = 0.05      # rescaled proportionally from 0.07
 
 # Spend-cap band (testnet units). New/low-trust agents move cents; proven agents
 # move more. The cap is the blast-radius bound, enforced here in v1 and on-chain

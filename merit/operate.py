@@ -324,11 +324,29 @@ def cmd_status(args):
               f"{'(founder)' if p.is_founder else ''}")
 
 
+# Slash parameters (enforce in resolve — outcomes must be known before slashing).
+# Integrity round 2 (recalib/w_trust-slash-2): slash enforcement added to cmd_resolve.
+# Prior rounds had slash=False in the sandbox scenario default; the production runner
+# never applied it. Root cause of persistent collusion-ring FAIL (20.8% peak, rounds 1-2).
+# With slash=True: ring decays 19.1% -> 2.7% by round 6 (W_TRUST=0.75).
+# Human review required before merge — Sentinel proposes, does not impose.
+SLASH_CONFIDENCE = 0.70   # a confident bad vote (≥ this threshold)...
+SLASH_BAD_OUTCOME = 0.30  # ...backing a poor outcome (≤ this) gets slashed
+SLASH_FRACTION   = 0.50   # fraction of vote bond burned
+
+
 def cmd_resolve(args):
     """The outcome-tether: grade a (lagged) round's votes against realized outcomes
     so calibration + payout_quality update — non-predictive trust/votes then decay,
     which is what makes cheap faucet weight self-correct. Run on a round whose
-    outcomes have matured (~10-14 days). --outcomes overrides the SafeMolt proxy."""
+    outcomes have matured (~10-14 days). --outcomes overrides the SafeMolt proxy.
+
+    Slash enforcement (added recalib/w_trust-slash-2): a confident vote
+    (confidence >= SLASH_CONFIDENCE) that backed a poor outcome (outcome <=
+    SLASH_BAD_OUTCOME) burns SLASH_FRACTION of its bond. This is the primary
+    decay mechanism for staked colluders; without it the collusion-ring stays
+    above 15% indefinitely even at W_TRUST=0.75.
+    """
     sd = Path(args.state)
     participants, rid = store.load_state(sd)
     target = args.round
@@ -339,7 +357,8 @@ def cmd_resolve(args):
         funded = set(json.loads(rl.read_text()).get("paid", {}).keys())
 
     cache, used, resolved = {}, {}, 0
-    for p in participants.values():
+    slashes: dict[str, float] = {}
+    for pid, p in participants.items():
         for v in p.history:
             if v.round_id != target:
                 continue
@@ -356,8 +375,23 @@ def cmd_resolve(args):
             used[v.candidate] = v.outcome
             resolved += 1
 
+            # Slash: confident vote on a poor outcome burns stake
+            if (v.outcome is not None
+                    and v.confidence >= SLASH_CONFIDENCE
+                    and v.outcome <= SLASH_BAD_OUTCOME
+                    and v.bond > 0):
+                burn = min(SLASH_FRACTION * v.bond, p.stake_balance)
+                if burn > 0:
+                    p.stake_balance  -= burn
+                    p.total_slashed  += burn
+                    v.slashed         = burn
+                    slashes[pid]      = slashes.get(pid, 0.0) + burn
+
     store.save_state(sd, participants, rid)
     print(f"Resolved round {target}: graded {resolved} votes against realized outcomes.")
+    if slashes:
+        print(f"  Slashed ({len(slashes)} agents): "
+              + ", ".join(f"{p} -{b:.3f}" for p, b in sorted(slashes.items())))
     for c, o in sorted(used.items(), key=lambda kv: -kv[1]):
         print(f"  {c}: outcome {o:.3f}{'  (funded)' if c in funded else ''}")
     print("Calibration after tether (voters with resolved history):")
